@@ -18,8 +18,10 @@ export const api = {
   getAlerts: () => http.get("/alerts").then(r => r.data),
   clearAlerts: () => http.delete("/alerts").then(r => r.data),
   runSignalCheck: () => http.post("/signals/check").then(r => r.data),
+  forceSignalCheck: () => http.post("/signals/check?force=true").then(r => r.data),
   aiAnalyze: (pair, mode) => http.post("/ai/analyze", { pair, mode }).then(r => r.data),
   sendTestEmail: () => http.post("/email/test").then(r => r.data),
+  triggerSignalCheck: (force = false) => http.post(`/signals/check${force ? "?force=true" : ""}`).then(r => r.data),
 };
 
 export const fmtUsd = (n, digits = 2) => {

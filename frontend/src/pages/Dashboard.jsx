@@ -83,8 +83,15 @@ export default function Dashboard() {
     setRefreshing(true);
     try {
       const r = await api.runSignalCheck();
-      if (r.triggered > 0) toast.success(`${r.triggered} signal(s) triggered`);
-      else toast.message("No signals — all positions within threshold");
+      if (r.triggered > 0) {
+        toast.success(
+          r.email_sent
+            ? `${r.triggered} market signal(s) · email sent`
+            : `${r.triggered} market signal(s) · no new email (same set)`
+        );
+      } else {
+        toast.message("No market signals — all pairs within threshold");
+      }
       await refresh();
     } catch { toast.error("Signal check failed"); }
     finally { setRefreshing(false); }

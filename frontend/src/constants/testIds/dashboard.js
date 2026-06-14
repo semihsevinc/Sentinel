@@ -46,6 +46,7 @@ export const TID = {
   // Settings dialog
   settingsDialog: "settings-dialog",
   thresholdInput: "threshold-input",
+  intervalInput: "interval-input",
   recipientEmailInput: "recipient-email-input",
   resendKeyInput: "resend-key-input",
   resendKeyStatus: "resend-key-status",

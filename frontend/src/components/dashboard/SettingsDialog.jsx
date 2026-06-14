@@ -3,10 +3,11 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/u
 import { TID } from "@/constants/testIds/dashboard";
 import { api } from "@/lib/apiClient";
 import { toast } from "sonner";
-import { FloppyDisk, Key, Envelope, Percent, CheckCircle, PaperPlaneTilt } from "@phosphor-icons/react";
+import { FloppyDisk, Key, Envelope, Percent, CheckCircle, PaperPlaneTilt, Clock } from "@phosphor-icons/react";
 
 export default function SettingsDialog({ open, onOpenChange, settings, onSaved }) {
   const [threshold, setThreshold] = useState(5);
+  const [interval, setIntervalMin] = useState(30);
   const [email, setEmail] = useState("");
   const [resendKey, setResendKey] = useState("");
   const [saving, setSaving] = useState(false);
@@ -15,6 +16,7 @@ export default function SettingsDialog({ open, onOpenChange, settings, onSaved }
   useEffect(() => {
     if (settings) {
       setThreshold(settings.threshold_pct ?? 5);
+      setIntervalMin(settings.check_interval_minutes ?? 30);
       setEmail(settings.recipient_email ?? "");
       setResendKey("");
     }
@@ -25,6 +27,7 @@ export default function SettingsDialog({ open, onOpenChange, settings, onSaved }
     try {
       const payload = {
         threshold_pct: parseFloat(threshold),
+        check_interval_minutes: parseInt(interval, 10),
         recipient_email: email,
       };
       if (resendKey.trim()) payload.resend_api_key = resendKey.trim();
@@ -33,11 +36,11 @@ export default function SettingsDialog({ open, onOpenChange, settings, onSaved }
       toast.success(
         resendKey.trim()
           ? `Settings saved · Resend key stored (${updated.resend_api_key_masked})`
-          : "Settings saved"
+          : `Settings saved · scan every ${updated.check_interval_minutes} min`
       );
       setResendKey("");
     } catch (e) {
-      toast.error("Failed to save settings");
+      toast.error(e?.response?.data?.detail || "Failed to save settings");
     } finally { setSaving(false); }
   };
 
@@ -67,17 +70,28 @@ export default function SettingsDialog({ open, onOpenChange, settings, onSaved }
         </DialogHeader>
 
         <div className="p-6 space-y-5">
-          <Field icon={Percent} label="Alert Threshold (%)" hint="Trigger signals when |change| exceeds this">
-            <input
-              data-testid={TID.thresholdInput}
-              type="number" step="0.1" min="0.1"
-              value={threshold}
-              onChange={(e) => setThreshold(e.target.value)}
-              className="input"
-            />
-          </Field>
+          <div className="grid grid-cols-2 gap-3">
+            <Field icon={Percent} label="Threshold (%)" hint="±24h move that triggers a signal">
+              <input
+                data-testid={TID.thresholdInput}
+                type="number" step="0.1" min="0.1"
+                value={threshold}
+                onChange={(e) => setThreshold(e.target.value)}
+                className="input"
+              />
+            </Field>
+            <Field icon={Clock} label="Scan Interval (min)" hint="How often the market is scanned">
+              <input
+                data-testid={TID.intervalInput}
+                type="number" step="1" min="1" max="1440"
+                value={interval}
+                onChange={(e) => setIntervalMin(e.target.value)}
+                className="input"
+              />
+            </Field>
+          </div>
 
-          <Field icon={Envelope} label="Recipient Email" hint="Where BUY/SELL emails are sent">
+          <Field icon={Envelope} label="Recipient Email" hint="Single consolidated email per new signal set">
             <input
               data-testid={TID.recipientEmailInput}
               type="email" value={email}
@@ -108,9 +122,16 @@ export default function SettingsDialog({ open, onOpenChange, settings, onSaved }
             />
             <span className="text-[10px] text-[var(--text-muted)]">
               {keySaved
-                ? "Key is stored on the server (encrypted at rest in MongoDB). It is never displayed in full."
+                ? "Key stored server-side and never displayed in full."
                 : "Get a free key at resend.com → API Keys. Leave empty to disable email alerts."}
             </span>
+          </div>
+
+          <div className="text-[10px] text-[var(--text-muted)] border border-[var(--border)] p-3 leading-relaxed">
+            <span className="text-[var(--accent)] font-bold">SIGNAL LOGIC:</span> Signals come from
+            <strong className="text-white"> live 24h market moves</strong> across all 32 supported pairs —
+            NOT from your portfolio entries. A consolidated email is sent
+            <strong className="text-white"> only when the signal set changes</strong>, so the same alerts won't be re-mailed every {interval || 30} minutes.
           </div>
 
           <div className="grid grid-cols-2 gap-3 pt-1">

@@ -92,6 +92,9 @@ class Settings(BaseModel):
     threshold_pct: float = 5.0
     recipient_email: str = ""
     resend_api_key: str = ""
+    check_interval_minutes: int = 30          # how often the scheduler runs
+    last_email_signature: str = ""            # hash of last sent signal set (de-dup)
+    last_email_sent_at: str = ""              # ISO timestamp of last email
 
 class Alert(BaseModel):
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
@@ -214,30 +217,35 @@ async def get_settings_doc() -> Settings:
     return Settings(**doc)
 
 
-# ---------- AI Rationale ----------
-async def ai_signal_rationale(pair: str, current_price: float, buy_price: float,
-                              change_pct: float, action: str, mode: str) -> str:
+# ---------- AI Rationale (market-based, batched) ----------
+async def ai_market_rationale_batch(signals: List[dict], mode: str) -> Dict[str, str]:
+    """signals: [{pair, price, change_24h, action}, ...]. Returns {pair: rationale_text}."""
+    if not signals:
+        return {}
     if not EMERGENT_LLM_KEY:
-        return f"{action} signal: {pair} moved {change_pct:+.2f}% from entry. Threshold-based recommendation in {mode} mode."
+        return {
+            s["pair"]: f"- 24h price action: {s['change_24h']:+.2f}%\n- Threshold breach triggered {s['action']} signal\n- Mode: {mode}"
+            for s in signals
+        }
     try:
         sys_msg = (
-            "You are a concise crypto/gold market analyst. Output ONLY 3 bullet points "
-            "(use '- ' prefix, no markdown bold) explaining the BUY/SELL signal rationale. "
-            "Reference current trend, sentiment context, and risk note. Keep total under 80 words. "
-            "Do NOT include disclaimers."
+            "You are a concise crypto/gold market analyst. For EACH asset given, produce exactly 3 short bullets "
+            "(prefix '- ', no markdown bold) covering: (1) market trend reading, (2) sentiment / catalyst context, "
+            "(3) risk note. Each bullet ≤18 words. Keep it market-data driven; do NOT reference the user's portfolio. "
+            "Output format STRICTLY as JSON: {\"PAIR/USDT\": \"- bullet1\\n- bullet2\\n- bullet3\", ...}. "
+            "No prose outside the JSON."
         )
         chat = LlmChat(
             api_key=EMERGENT_LLM_KEY,
-            session_id=f"signal-{pair}-{uuid.uuid4().hex[:8]}",
+            session_id=f"market-{uuid.uuid4().hex[:8]}",
             system_message=sys_msg,
         ).with_model("gemini", "gemini-3-flash-preview")
-
-        prompt = (
-            f"Asset: {pair}\nCurrent Price: ${current_price:,.2f}\n"
-            f"Entry Price: ${buy_price:,.2f}\nChange: {change_pct:+.2f}%\n"
-            f"Action: {action}\nMode: {mode} ({'short-term 15m/1h/4h' if mode=='DAY_TRADER' else 'daily/weekly macro'})\n"
-            "Generate 3-bullet rationale."
+        rows = "\n".join(
+            f"- {s['pair']} | price ${s['price']:,.4f} | 24h {s['change_24h']:+.2f}% | signal {s['action']}"
+            for s in signals
         )
+        mode_ctx = "short-term 15m/1h/4h momentum" if mode == "DAY_TRADER" else "daily/weekly macro positioning"
+        prompt = f"Mode: {mode} ({mode_ctx})\nAssets with triggered signals:\n{rows}\n\nReturn JSON map of pair to rationale."
         chunks = []
         async for ev in chat.stream_message(UserMessage(text=prompt)):
             cls_name = type(ev).__name__
@@ -246,42 +254,68 @@ async def ai_signal_rationale(pair: str, current_price: float, buy_price: float,
             elif cls_name == "StreamDone":
                 break
         text = "".join(chunks).strip()
-        return text or f"{action} signal at {change_pct:+.2f}% threshold breach."
+        # Extract JSON from the response (Gemini sometimes wraps in ```json blocks)
+        import re, json as _json
+        m = re.search(r"\{[\s\S]*\}", text)
+        if m:
+            try:
+                parsed = _json.loads(m.group(0))
+                if isinstance(parsed, dict):
+                    return {k: str(v) for k, v in parsed.items()}
+            except Exception:
+                pass
+        # Fallback: same rationale for all
+        return {s["pair"]: text or f"- {s['action']} signal at {s['change_24h']:+.2f}% 24h move." for s in signals}
     except Exception as e:
-        logger.error(f"AI rationale error: {e}")
-        return f"{action} signal: {pair} moved {change_pct:+.2f}% from entry. (AI offline)"
+        logger.warning(f"AI batch rationale failed: {e}")
+        return {s["pair"]: f"- {s['action']} signal: {s['change_24h']:+.2f}% 24h move (AI offline)." for s in signals}
 
 
 # ---------- Email ----------
-def build_email_html(alert: Alert, mode: str) -> str:
-    color = "#00E676" if alert.action == "BUY" else "#FF3B30"
+def _signal_row(s: dict) -> str:
+    color = "#00E676" if s["action"] == "BUY" else "#FF3B30"
     rationale_html = "".join(
-        f"<li style='margin:4px 0;'>{line.lstrip('- ').strip()}</li>"
-        for line in alert.rationale.splitlines() if line.strip()
+        f"<div style='margin:2px 0;color:#D4D4D4;'>{line.lstrip('- ').strip()}</div>"
+        for line in (s.get("rationale") or "").splitlines() if line.strip()
     )
-    rr = "1 : 2" if alert.action == "BUY" else "1 : 1.5"
+    return f"""
+    <tr><td style="padding:14px 16px;border-bottom:1px solid #262626;vertical-align:top;">
+      <table width="100%" cellpadding="0" cellspacing="0">
+        <tr>
+          <td style="width:90px;">
+            <span style="display:inline-block;padding:4px 10px;border:1px solid {color};color:{color};font-weight:700;letter-spacing:2px;font-size:11px;">{s['action']}</span>
+          </td>
+          <td style="color:#fff;font-weight:700;font-size:14px;">{s['pair']}</td>
+          <td style="text-align:right;color:#fff;font-family:monospace;">${s['price']:,.4f}</td>
+          <td style="text-align:right;width:90px;color:{color};font-family:monospace;font-weight:700;">{s['change_24h']:+.2f}%</td>
+        </tr>
+      </table>
+      <div style="margin-top:8px;font-size:12px;line-height:1.6;">{rationale_html}</div>
+    </td></tr>
+    """
+
+def build_consolidated_email(signals: List[dict], mode: str, threshold: float) -> str:
+    rows = "".join(_signal_row(s) for s in signals)
+    buy_count = sum(1 for s in signals if s["action"] == "BUY")
+    sell_count = sum(1 for s in signals if s["action"] == "SELL")
+    ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     return f"""
     <table width="100%" cellpadding="0" cellspacing="0" style="font-family:'Courier New',monospace;background:#050505;color:#fff;padding:24px;">
-      <tr><td style="border:1px solid #262626;padding:20px;">
-        <h2 style="color:{color};margin:0 0 8px;letter-spacing:2px;">{alert.action} SIGNAL — {alert.pair}</h2>
-        <p style="color:#A3A3A3;margin:0 0 16px;font-size:12px;letter-spacing:1px;">MODE: {mode}</p>
-        <table style="width:100%;border-collapse:collapse;margin-bottom:16px;">
-          <tr><td style="padding:6px 0;color:#A3A3A3;">Current Price</td><td style="text-align:right;color:#fff;">${alert.current_price:,.2f}</td></tr>
-          <tr><td style="padding:6px 0;color:#A3A3A3;">Entry / Target</td><td style="text-align:right;color:#fff;">${alert.target_price:,.2f}</td></tr>
-          <tr><td style="padding:6px 0;color:#A3A3A3;">Change</td><td style="text-align:right;color:{color};">{alert.change_pct:+.2f}%</td></tr>
-          <tr><td style="padding:6px 0;color:#A3A3A3;">Threshold</td><td style="text-align:right;color:#F5D90A;">{alert.threshold:.2f}%</td></tr>
-          <tr><td style="padding:6px 0;color:#A3A3A3;">Risk / Reward</td><td style="text-align:right;color:#F5D90A;">{rr}</td></tr>
-        </table>
-        <h3 style="color:#F5D90A;font-size:13px;letter-spacing:1px;margin:0 0 8px;">CATALYST</h3>
-        <ul style="color:#fff;padding-left:18px;margin:0 0 16px;">{rationale_html}</ul>
-        <p style="font-size:10px;color:#525252;border-top:1px solid #262626;padding-top:12px;margin:0;">
-          DISCLAIMER: This is an automated algorithmic signal. Not financial advice. Crypto and gold markets are highly volatile. Do your own research.
-        </p>
+      <tr><td style="border:1px solid #262626;">
+        <div style="padding:20px 16px 12px;border-bottom:1px solid #262626;">
+          <div style="color:#F5D90A;letter-spacing:3px;font-size:11px;">SENTINEL // TRADER · MARKET SIGNALS</div>
+          <h2 style="color:#fff;margin:6px 0 8px;font-size:20px;">{len(signals)} signals · {buy_count} BUY · {sell_count} SELL</h2>
+          <div style="color:#A3A3A3;font-size:12px;">Mode: {mode} · Threshold: ±{threshold:.2f}% · {ts}</div>
+        </div>
+        <table width="100%" cellpadding="0" cellspacing="0">{rows}</table>
+        <div style="padding:14px 16px;font-size:10px;color:#525252;border-top:1px solid #262626;line-height:1.6;">
+          DISCLAIMER: These signals are derived from 24h market price action only and are not personalized to your portfolio. Crypto and gold markets are highly volatile. This is automated analysis, not financial advice. Always do your own research.
+        </div>
       </td></tr>
     </table>
     """
 
-async def send_alert_email(alert: Alert, settings: Settings) -> bool:
+async def send_consolidated_email(signals: List[dict], settings: Settings) -> bool:
     key = settings.resend_api_key or RESEND_API_KEY
     to = settings.recipient_email or DEFAULT_RECIPIENT
     if not key or not to:
@@ -289,86 +323,135 @@ async def send_alert_email(alert: Alert, settings: Settings) -> bool:
         return False
     try:
         resend.api_key = key
+        buy_count = sum(1 for s in signals if s["action"] == "BUY")
+        sell_count = sum(1 for s in signals if s["action"] == "SELL")
+        subj = f"[Sentinel] {len(signals)} market signals — {buy_count} BUY · {sell_count} SELL"
         params = {
             "from": SENDER_EMAIL,
             "to": [to],
-            "subject": f"[{alert.action}] {alert.pair} — {alert.change_pct:+.2f}% threshold hit",
-            "html": build_email_html(alert, settings.mode),
+            "subject": subj,
+            "html": build_consolidated_email(signals, settings.mode, settings.threshold_pct),
         }
         await asyncio.to_thread(resend.Emails.send, params)
         return True
     except Exception as e:
-        logger.error(f"Email send failed: {e}")
+        logger.error(f"Consolidated email send failed: {e}")
         return False
 
 
-# ---------- Signal check core ----------
-async def run_signal_check() -> List[Alert]:
-    from datetime import timedelta
+# ---------- Signal check core (market-based) ----------
+def _signal_signature(signals: List[dict]) -> str:
+    """Stable hash of the (pair, action) set so we don't re-email the same alerts."""
+    import hashlib
+    items = sorted([f"{s['pair']}:{s['action']}" for s in signals])
+    return hashlib.sha1("|".join(items).encode()).hexdigest()[:16]
+
+async def run_signal_check() -> dict:
+    """Scan ALL supported pairs for 24h price moves crossing the threshold.
+    Signal direction is based on MARKET action only — independent of user's portfolio.
+    Sends ONE consolidated email per distinct signal set (deduped via signature hash).
+    """
     settings = await get_settings_doc()
-    assets = await db.assets.find({"status": "ACTIVE"}, {"_id": 0}).to_list(1000)
-    if not assets:
-        return []
-    pairs = list({a["pair"] for a in assets})
-    prices = await get_all_prices(pairs)
-    new_alerts: List[Alert] = []
+    prices = await get_all_prices(SUPPORTED_PAIRS)
+    if not prices:
+        return {"triggered": 0, "email_sent": False, "reason": "no price data"}
 
-    # Batch-fetch recent alerts (last 30 min) once; build in-memory lookup
-    cutoff = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat()
-    recent = await db.alerts.find(
-        {"created_at": {"$gte": cutoff}}, {"_id": 0}
-    ).to_list(1000)
-    alert_lookup: Dict[tuple, str] = {}
-    for al in recent:
-        key = (al["pair"], al["action"])
-        if key not in alert_lookup or al["created_at"] > alert_lookup[key]:
-            alert_lookup[key] = al["created_at"]
-
-    for a in assets:
-        pair = a["pair"]
-        price_info = prices.get(pair)
-        if not price_info:
-            continue
-        cp = price_info["price"]
-        bp = float(a["buy_price"])
-        if bp <= 0:
-            continue
-        change = ((cp - bp) / bp) * 100
+    candidates: List[dict] = []
+    for pair, info in prices.items():
+        change = float(info.get("change_24h", 0.0) or 0.0)
         if abs(change) < settings.threshold_pct:
             continue
+        # Market convention used here:
+        #   strong UP move (>+threshold)   → SELL (overextended / take-profit signal)
+        #   strong DOWN move (>-threshold) → BUY  (oversold / dip-accumulation signal)
         action = "SELL" if change > 0 else "BUY"
+        candidates.append({
+            "pair": pair,
+            "price": float(info["price"]),
+            "change_24h": change,
+            "action": action,
+        })
 
-        # de-dupe via in-memory lookup
-        if (pair, action) in alert_lookup:
-            continue
+    if not candidates:
+        return {"triggered": 0, "email_sent": False, "reason": "no threshold breaches"}
 
-        rationale = await ai_signal_rationale(pair, cp, bp, change, action, settings.mode)
+    # Sort by absolute move (most impactful first)
+    candidates.sort(key=lambda x: abs(x["change_24h"]), reverse=True)
+
+    # Generate AI rationale for the full set in ONE call
+    rationales = await ai_market_rationale_batch(candidates, settings.mode)
+    for c in candidates:
+        c["rationale"] = rationales.get(c["pair"]) or f"- {c['action']} signal: {c['change_24h']:+.2f}% 24h move."
+
+    # De-dup: only send email if signal set differs from last sent
+    sig = _signal_signature(candidates)
+    email_sent = False
+    if sig != settings.last_email_signature:
+        email_sent = await send_consolidated_email(candidates, settings)
+        if email_sent:
+            await db.settings.update_one(
+                {"id": "default"},
+                {"$set": {
+                    "last_email_signature": sig,
+                    "last_email_sent_at": datetime.now(timezone.utc).isoformat(),
+                }},
+            )
+    else:
+        logger.info(f"Signal set unchanged (sig={sig}); skipping email.")
+
+    # Persist each signal as an Alert for the in-app feed
+    now_iso = datetime.now(timezone.utc).isoformat()
+    new_alert_docs = []
+    for c in candidates:
         alert = Alert(
-            pair=pair, action=action, current_price=cp, target_price=bp,
-            change_pct=change, rationale=rationale, mode=settings.mode,
-            threshold=settings.threshold_pct,
+            pair=c["pair"], action=c["action"],
+            current_price=c["price"], target_price=c["price"],
+            change_pct=c["change_24h"], rationale=c["rationale"],
+            mode=settings.mode, threshold=settings.threshold_pct,
+            email_sent=email_sent,
         )
-        sent = await send_alert_email(alert, settings)
-        alert.email_sent = sent
-        await db.alerts.insert_one(alert.model_dump())
-        new_alerts.append(alert)
-        alert_lookup[(pair, action)] = alert.created_at  # prevent re-trigger in same run
-    return new_alerts
+        new_alert_docs.append(alert.model_dump())
+    if new_alert_docs:
+        await db.alerts.insert_many(new_alert_docs)
+
+    return {
+        "triggered": len(candidates),
+        "email_sent": email_sent,
+        "signature": sig,
+        "signals": candidates,
+        "sent_at": now_iso if email_sent else None,
+    }
 
 
 # ---------- FastAPI app ----------
 scheduler = AsyncIOScheduler()
+SIGNAL_JOB_ID = "signal_check"
+
+async def _scheduled_signal_job():
+    try:
+        await run_signal_check()
+    except Exception as e:
+        logger.error(f"Scheduled job error: {e}")
+
+async def apply_scheduler_interval(minutes: int):
+    """Reschedule the signal job to the given interval (clamped 1..1440 minutes)."""
+    minutes = max(1, min(1440, int(minutes or 30)))
+    try:
+        scheduler.reschedule_job(SIGNAL_JOB_ID, trigger="interval", minutes=minutes)
+    except Exception:
+        scheduler.add_job(_scheduled_signal_job, "interval", minutes=minutes,
+                          id=SIGNAL_JOB_ID, replace_existing=True)
+    logger.info(f"Scheduler interval set to {minutes} min")
+    return minutes
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    async def job():
-        try:
-            await run_signal_check()
-        except Exception as e:
-            logger.error(f"Scheduled job error: {e}")
-    scheduler.add_job(job, "interval", minutes=5, id="signal_check", replace_existing=True)
+    s = await get_settings_doc()
+    interval = max(1, int(s.check_interval_minutes or 30))
+    scheduler.add_job(_scheduled_signal_job, "interval", minutes=interval,
+                      id=SIGNAL_JOB_ID, replace_existing=True)
     scheduler.start()
-    logger.info("Scheduler started — signal check every 5 min")
+    logger.info(f"Scheduler started — signal check every {interval} min")
     yield
     scheduler.shutdown(wait=False)
     client.close()
@@ -501,7 +584,20 @@ async def update_settings(body: dict):
             update[k] = body[k]
         elif k in body and body[k] == "" and k in ("recipient_email", "resend_api_key"):
             update[k] = ""
+    # interval (numeric, clamped)
+    if "check_interval_minutes" in body and body["check_interval_minutes"] not in (None, ""):
+        try:
+            iv = int(body["check_interval_minutes"])
+            update["check_interval_minutes"] = max(1, min(1440, iv))
+        except (TypeError, ValueError):
+            raise HTTPException(400, "check_interval_minutes must be an integer (1..1440)")
+    # If threshold changes, reset the de-dup signature so the next check can email
+    if "threshold_pct" in body and float(body["threshold_pct"]) != current.threshold_pct:
+        update["last_email_signature"] = ""
     await db.settings.update_one({"id": "default"}, {"$set": update}, upsert=True)
+    # Apply scheduler interval immediately if it changed
+    if update.get("check_interval_minutes") != current.check_interval_minutes:
+        await apply_scheduler_interval(update["check_interval_minutes"])
     return await get_settings()
 
 @api.get("/alerts")
@@ -512,12 +608,17 @@ async def list_alerts(limit: int = 50):
 @api.delete("/alerts")
 async def clear_alerts():
     await db.alerts.delete_many({})
+    # Also clear the email de-dup so the next check can email again
+    await db.settings.update_one({"id": "default"}, {"$set": {"last_email_signature": ""}})
     return {"ok": True}
 
 @api.post("/signals/check")
-async def trigger_signal_check():
-    alerts = await run_signal_check()
-    return {"triggered": len(alerts), "alerts": [a.model_dump() for a in alerts]}
+async def trigger_signal_check(force: bool = False):
+    """Manually run a market signal scan. ?force=true bypasses the email de-dup."""
+    if force:
+        await db.settings.update_one({"id": "default"}, {"$set": {"last_email_signature": ""}})
+    result = await run_signal_check()
+    return result
 
 @api.post("/ai/analyze")
 async def ai_analyze(body: dict):
