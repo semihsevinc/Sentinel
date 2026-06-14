@@ -1,0 +1,112 @@
+{
+  "project_context": {
+    "domain": "Finance, Crypto, Gold Trading",
+    "theme": "Dark",
+    "archetype": "Archetype 4 (Swiss & High-Contrast) + Terminal (Retro-Futurism)",
+    "emotional_tone": "Professional, precise, confident, analytical, high-stakes"
+  },
+  "typography": {
+    "headings": {
+      "family": "Chivo",
+      "weights": ["400", "700", "900"],
+      "classes": "font-sans tracking-tight"
+    },
+    "body_and_data": {
+      "family": "JetBrains Mono",
+      "weights": ["400", "500", "700"],
+      "classes": "font-mono tracking-tight"
+    },
+    "rules": [
+      "Avoid Inter, Roboto, and Space Grotesk completely.",
+      "Use JetBrains Mono for all numeric data, tickers, and P&L for vertical alignment.",
+      "Uppercase labels with wide tracking (tracking-[0.2em]) for overlines and micro-copy.",
+      "Tight line-height for headings (leading-none)."
+    ],
+    "install_command": "yarn add @fontsource/chivo @fontsource/jetbrains-mono"
+  },
+  "color_palette": {
+    "base": {
+      "background": "#050505",
+      "surface": "#121212",
+      "surface_hover": "#1A1A1A",
+      "border": "#262626",
+      "border_focus": "#F5D90A"
+    },
+    "text": {
+      "primary": "#FFFFFF",
+      "secondary": "#A3A3A3",
+      "muted": "#525252"
+    },
+    "accents": {
+      "primary": "#F5D90A",
+      "primary_hover": "#D4BC08",
+      "success_buy": "#00E676",
+      "danger_sell": "#FF3B30",
+      "gold_asset": "#FFC107",
+      "crypto_asset": "#60A5FA"
+    },
+    "rules": [
+      "No purple-on-white gradients.",
+      "Pure dark mode with absolute black (#050505) and distinct surface boundaries.",
+      "Color is function: 95% monochrome, color only used to guide action or indicate P&L.",
+      "Use primary accent (Cyber Yellow) strictly for active focus states and primary actions."
+    ]
+  },
+  "layout_and_spacing": {
+    "grid_strategy": "MODE B: The Control Room Grid",
+    "spacing_scale": "Dense but intentional. p-4 to p-6 inside cards. gap-4 between widgets.",
+    "rules": [
+      "North-Star Metric (Total Portfolio Value) goes Top-Left.",
+      "Collapsible or compact side navigation if applicable.",
+      "Strict grid hierarchy. Ensure widgets stretch to match neighbors using h-full.",
+      "No centered alignments. Left-align dense data. Right-align numerical values in tables."
+    ]
+  },
+  "surface_strategies": {
+    "style": "Retro-Futurism / Terminal Look",
+    "borders": "1px solid #262626 on all widgets. Remove border-radius or use max 2px (rounded-sm).",
+    "shadows": "No soft shadows. Flat design. Use subtle colored drop-shadow ONLY on active elements.",
+    "backgrounds": "Solid colors only. No glassmorphism. No gradients."
+  },
+  "component_rules": {
+    "buttons": "Flat, sharp edges (rounded-none). 1px border. Hover state flips colors or intensifies border.",
+    "tables": "Dense. border-collapse. Subdued row borders. JetBrains Mono for all cell data.",
+    "inputs": "Dark background (#0A0A0A), 1px border (#262626). Focus ring must be primary accent (#F5D90A) with 0 radius.",
+    "cards": "Remove default shadcn rounded corners. Use rounded-none or rounded-sm. No shadows.",
+    "badges": "Sharp corners. 1px solid border matching text color. Transparent background."
+  },
+  "icons_and_media": {
+    "icon_library": "@phosphor-icons/react",
+    "install_command": "yarn add @phosphor-icons/react",
+    "icon_style": "Sharp, technical (Regular or Bold weight, avoid Duotone for terminal look).",
+    "media_urls": [
+      {
+        "url": "https://images.unsplash.com/photo-1590283603385-17ffb3a7f29f?crop=entropy&cs=srgb&fm=jpg&ixid=M3w3NDk1Nzl8MHwxfHNlYXJjaHwyfHxhYnN0cmFjdCUyMGRhcmslMjBzdG9jayUyMG1hcmtldCUyMGNoYXJ0fGVufDB8fHx8MTc4MTQ1ODA1Nnww&ixlib=rb-4.1.0&q=85",
+        "category": "background",
+        "description": "Dark abstract stock market chart for empty states or subtle hero background overlay (opacity 10%)"
+      },
+      {
+        "url": "https://images.unsplash.com/photo-1513346940221-6f673d962e97?crop=entropy&cs=srgb&fm=jpg&ixid=M3w3NDk1Nzd8MHwxfHNlYXJjaHwxfHxnb2xkJTIwdGV4dHVyZSUyMGRhcmslMjBhYnN0cmFjdHxlbnwwfHx8fDE3ODE0NTgwNTZ8MA&ixlib=rb-4.1.0&q=85",
+        "category": "asset_texture",
+        "description": "Abstract gold texture for Gold asset card backgrounds (opacity 20%)"
+      }
+    ]
+  },
+  "motion_and_interactions": {
+    "hover_states": "Crisp and instant. Background shifts to slightly lighter grey, borders brighten.",
+    "focus_states": "High contrast 2px solid Cyber Yellow ring.",
+    "animations": "Minimal to none. Use instant feedback or very fast transitions (100ms) to maintain the terminal speed feel."
+  },
+  "testing": {
+    "data_testid_rules": "All interactive and key informational elements MUST include a data-testid attribute in kebab-case (e.g., 'buy-button', 'portfolio-value', 'asset-dropdown')."
+  },
+  "instructions_to_main_agent": [
+    "IMPORTANT: Write .js or .jsx files, NOT .tsx files. The project uses JavaScript, not TypeScript.",
+    "Build a pure dark-mode dashboard reflecting a terminal/pro-trader aesthetic.",
+    "Use standard HTML/Tailwind for structural layout and deeply customize shadcn/ui components by overriding their rounding (to none/sm) and borders.",
+    "Do NOT use soft shadows or glassmorphism. Stick to solid dark backgrounds (#050505 and #121212).",
+    "Format ALL numeric values, prices, and P&L with the JetBrains Mono font.",
+    "Color code P&L clearly: Green (#00E676) for profit/buy, Red (#FF3B30) for loss/sell. Do not use generic green/red, use these vibrant terminal colors.",
+    "Ensure all interactable elements have a data-testid."
+  ]
+}
