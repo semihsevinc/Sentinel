@@ -38,14 +38,18 @@ export default function Dashboard() {
   }, []);
 
   const refreshSettings = useCallback(async () => {
-    try { setSettings(await api.getSettings()); } catch (e) { /* ignore */ }
+    try {
+      setSettings(await api.getSettings());
+    } catch (e) {
+      console.error("Failed to load settings", e);
+    }
   }, []);
 
   useEffect(() => {
     refresh();
     refreshSettings();
-    const id = setInterval(refresh, 30000); // refresh every 30s
-    return () => clearInterval(id);
+    const intervalId = setInterval(refresh, 30000); // refresh every 30s
+    return () => clearInterval(intervalId);
   }, [refresh, refreshSettings]);
 
   const onModeChange = async (mode) => {
@@ -161,28 +165,4 @@ export default function Dashboard() {
       />
     </div>
   );
-}
-
-// Shared input class via global CSS layer (since Tailwind utilities are fine)
-const styles = `
-.input {
-  background: #0A0A0A;
-  border: 1px solid #262626;
-  padding: 10px 12px;
-  font-family: 'JetBrains Mono', monospace;
-  font-size: 13px;
-  color: #ffffff;
-  outline: none;
-  width: 100%;
-  border-radius: 0;
-}
-.input:focus { border-color: #F5D90A; box-shadow: 0 0 0 1px #F5D90A inset; }
-.input::placeholder { color: #525252; }
-select.input option { background: #0A0A0A; color: #ffffff; }
-`;
-if (typeof document !== "undefined" && !document.getElementById("dash-input-styles")) {
-  const tag = document.createElement("style");
-  tag.id = "dash-input-styles";
-  tag.innerHTML = styles;
-  document.head.appendChild(tag);
 }

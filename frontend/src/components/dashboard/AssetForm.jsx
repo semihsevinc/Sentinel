@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useMemo } from "react";
 import { TID } from "@/constants/testIds/dashboard";
 import { Plus, X, Check } from "@phosphor-icons/react";
 import { toast } from "sonner";
@@ -9,9 +9,10 @@ const PAIRS = [
   "POL/USDT", "LTC/USDT", "GOLD/USD",
 ];
 
-const empty = { pair: "BTC/USDT", amount: "", buy_price: "", status: "ACTIVE", sell_price: "", note: "" };
-
 export default function AssetForm({ onSubmit, editing, onCancelEdit }) {
+  const empty = useMemo(() => ({
+    pair: "BTC/USDT", amount: "", buy_price: "", status: "ACTIVE", sell_price: "", note: "",
+  }), []);
   const [form, setForm] = useState(empty);
 
   useEffect(() => {
@@ -27,7 +28,7 @@ export default function AssetForm({ onSubmit, editing, onCancelEdit }) {
     } else {
       setForm(empty);
     }
-  }, [editing]);
+  }, [editing, empty]);
 
   const update = (k, v) => setForm((f) => ({ ...f, [k]: v }));
 

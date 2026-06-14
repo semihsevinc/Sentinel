@@ -125,6 +125,22 @@ body {
   animation: pulse-dot 1.6s ease-in-out infinite;
 }
 
+/* Form inputs (used across dashboard) */
+.input {
+  background: #0A0A0A;
+  border: 1px solid #262626;
+  padding: 10px 12px;
+  font-family: 'JetBrains Mono', monospace;
+  font-size: 13px;
+  color: #ffffff;
+  outline: none;
+  width: 100%;
+  border-radius: 0;
+}
+.input:focus { border-color: #F5D90A; box-shadow: 0 0 0 1px #F5D90A inset; }
+.input::placeholder { color: #525252; }
+select.input option { background: #0A0A0A; color: #ffffff; }
+
 /* Scrollbar */
 ::-webkit-scrollbar { width: 8px; height: 8px; }
 ::-webkit-scrollbar-track { background: var(--bg); }
