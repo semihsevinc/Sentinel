@@ -6,7 +6,12 @@ import { toast } from "sonner";
 const PAIRS = [
   "BTC/USDT", "ETH/USDT", "SOL/USDT", "BNB/USDT", "XRP/USDT",
   "ADA/USDT", "DOGE/USDT", "AVAX/USDT", "DOT/USDT", "LINK/USDT",
-  "POL/USDT", "LTC/USDT", "GOLD/USD",
+  "POL/USDT", "LTC/USDT",
+  "ARB/USDT", "ATH/USDT", "ATOM/USDT", "BEAM/USDT", "ENA/USDT",
+  "EOS/USDT", "ERA/USDT", "FIDA/USDT", "MORPHO/USDT", "PAXG/USDT",
+  "PUMP/USDT", "PYTH/USDT", "RAY/USDT", "SKY/USDT", "TRUMP/USDT",
+  "WCT/USDT", "WIF/USDT", "WLD/USDT", "XAUT/USDT",
+  "GOLD/USD",
 ];
 
 export default function AssetForm({ onSubmit, editing, onCancelEdit }) {

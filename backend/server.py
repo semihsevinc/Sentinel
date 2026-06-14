@@ -39,13 +39,24 @@ CG_IDS = {
     "BTC": "bitcoin", "ETH": "ethereum", "SOL": "solana", "BNB": "binancecoin",
     "XRP": "ripple", "ADA": "cardano", "DOGE": "dogecoin", "POL": "polygon-ecosystem-token",
     "AVAX": "avalanche-2", "DOT": "polkadot", "LINK": "chainlink", "LTC": "litecoin",
-    "USDT": "tether"
+    "USDT": "tether",
+    # Extended portfolio
+    "ARB": "arbitrum", "ATH": "aethir", "ATOM": "cosmos", "BEAM": "beam-2",
+    "ENA": "ethena", "EOS": "eos", "ERA": "caldera", "FIDA": "bonfida",
+    "MORPHO": "morpho", "PAXG": "pax-gold", "PUMP": "pump-fun", "PYTH": "pyth-network",
+    "RAY": "raydium", "SKY": "sky", "TRUMP": "official-trump", "WCT": "connect-token-wct",
+    "WIF": "dogwifcoin", "WLD": "worldcoin-wld", "XAUT": "tether-gold",
 }
 
 SUPPORTED_PAIRS = [
     "BTC/USDT", "ETH/USDT", "SOL/USDT", "BNB/USDT", "XRP/USDT",
     "ADA/USDT", "DOGE/USDT", "AVAX/USDT", "DOT/USDT", "LINK/USDT",
-    "POL/USDT", "LTC/USDT", "GOLD/USD"
+    "POL/USDT", "LTC/USDT",
+    "ARB/USDT", "ATH/USDT", "ATOM/USDT", "BEAM/USDT", "ENA/USDT",
+    "EOS/USDT", "ERA/USDT", "FIDA/USDT", "MORPHO/USDT", "PAXG/USDT",
+    "PUMP/USDT", "PYTH/USDT", "RAY/USDT", "SKY/USDT", "TRUMP/USDT",
+    "WCT/USDT", "WIF/USDT", "WLD/USDT", "XAUT/USDT",
+    "GOLD/USD",
 ]
 
 # Simple in-memory price cache to avoid CoinGecko rate limits
@@ -515,6 +526,39 @@ async def ai_analyze(body: dict):
     except Exception as e:
         logger.error(f"AI analyze error: {e}")
         raise HTTPException(500, "AI analysis failed")
+
+
+@api.post("/assets/bulk")
+async def bulk_create_assets(body: dict):
+    """Bulk-create positions. Body: {items: [{pair, amount, buy_price?}]}.
+    If buy_price omitted, uses current market price (so P&L starts at 0%)."""
+    items = body.get("items") or []
+    if not items:
+        raise HTTPException(400, "items required")
+    pairs = list({i["pair"] for i in items if i.get("pair") in SUPPORTED_PAIRS})
+    prices_map = await get_all_prices(pairs)
+    created = []
+    skipped = []
+    for it in items:
+        pair = it.get("pair")
+        amount = it.get("amount")
+        if pair not in SUPPORTED_PAIRS or amount is None:
+            skipped.append({"pair": pair, "reason": "unsupported or missing amount"})
+            continue
+        bp = it.get("buy_price")
+        if bp is None:
+            info = prices_map.get(pair)
+            if not info:
+                skipped.append({"pair": pair, "reason": "price unavailable"})
+                continue
+            bp = info["price"]
+        asset = Asset(
+            pair=pair, amount=float(amount), buy_price=float(bp),
+            status="ACTIVE", sell_price=None, note=it.get("note", "imported"),
+        )
+        await db.assets.insert_one(asset.model_dump())
+        created.append(asset.model_dump())
+    return {"created": len(created), "skipped": skipped, "items": created}
 
 
 @api.post("/email/test")
