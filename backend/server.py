@@ -59,9 +59,13 @@ SUPPORTED_PAIRS = [
     "GOLD/USD",
 ]
 
-# Simple in-memory price cache to avoid CoinGecko rate limits
+# Price cache + rate-limit protection (CoinGecko free tier is ~10-30 req/min per IP)
 _price_cache: Dict[str, Dict] = {"data": {}, "ts": 0.0}
-_CACHE_TTL = 60  # seconds
+_CACHE_TTL = 120                # serve from cache for 2 min
+_COOLDOWN_AFTER_429 = 90        # after a 429, do not retry for this many seconds
+_last_failed_ts: float = 0.0
+_last_429_log_ts: float = 0.0   # rate-limit log noise
+_price_lock = asyncio.Lock()    # prevent stampede on cache miss
 
 # ---------- Models ----------
 class Asset(BaseModel):
@@ -104,7 +108,10 @@ class Alert(BaseModel):
 
 
 # ---------- Price fetchers ----------
-async def fetch_crypto_prices(symbols: List[str]) -> Dict[str, float]:
+async def fetch_crypto_prices(symbols: List[str]) -> Dict[str, Dict[str, float]]:
+    """Returns {SYM: {price, change_24h}}. Returns ("RATE_LIMITED", {}) tuple-style via raise on 429."""
+    global _last_failed_ts, _last_429_log_ts
+    import time as _t
     ids = [CG_IDS[s] for s in symbols if s in CG_IDS]
     if not ids:
         return {}
@@ -112,10 +119,16 @@ async def fetch_crypto_prices(symbols: List[str]) -> Dict[str, float]:
     try:
         async with httpx.AsyncClient(timeout=10.0) as c:
             r = await c.get(url)
-            r.raise_for_status()
-            data = r.json()
-        if not isinstance(data, dict) or "status" in data and isinstance(data.get("status"), dict) and data["status"].get("error_code"):
-            logger.warning(f"CoinGecko rate-limited: {data}")
+        if r.status_code == 429:
+            _last_failed_ts = _t.time()
+            if _t.time() - _last_429_log_ts > 60:
+                logger.warning(f"CoinGecko rate-limited (HTTP 429). Backing off {_COOLDOWN_AFTER_429}s.")
+                _last_429_log_ts = _t.time()
+            return {}
+        r.raise_for_status()
+        data = r.json()
+        if not isinstance(data, dict) or ("status" in data and isinstance(data.get("status"), dict) and data["status"].get("error_code")):
+            _last_failed_ts = _t.time()
             return {}
         out = {}
         for sym in symbols:
@@ -128,7 +141,8 @@ async def fetch_crypto_prices(symbols: List[str]) -> Dict[str, float]:
                 }
         return out
     except Exception as e:
-        logger.error(f"CoinGecko error: {e}")
+        _last_failed_ts = _t.time()
+        logger.warning(f"CoinGecko fetch failed: {e}")
         return {}
 
 async def fetch_gold_price() -> Optional[Dict[str, float]]:
@@ -137,45 +151,57 @@ async def fetch_gold_price() -> Optional[Dict[str, float]]:
             r = await c.get("https://api.gold-api.com/price/XAU")
             r.raise_for_status()
             d = r.json()
-            # API returns price per troy ounce in USD
             return {"price": float(d.get("price", 0)), "change_24h": 0.0}
     except Exception as e:
-        logger.error(f"Gold API error: {e}")
+        logger.warning(f"Gold API failed: {e}")
         return None
 
 async def get_all_prices(pairs: List[str]) -> Dict[str, Dict[str, float]]:
-    import time
+    import time as _t
     cached = _price_cache["data"]
-    age = time.time() - _price_cache["ts"]
+    age = _t.time() - _price_cache["ts"]
 
     # Serve cache if fresh
     if age < _CACHE_TTL and all(p in cached for p in pairs):
         return {p: cached[p] for p in pairs if p in cached}
 
-    # Refresh all supported pairs once and store in cache
-    crypto_syms = [p.split("/")[0] for p in SUPPORTED_PAIRS if p != "GOLD/USD"]
-    tasks = [fetch_crypto_prices(crypto_syms), fetch_gold_price()]
-    res = await asyncio.gather(*tasks, return_exceptions=True)
-    crypto = res[0] if isinstance(res[0], dict) else {}
-    gold = res[1] if isinstance(res[1], dict) else None
+    # Cooldown: if we recently hit 429/error, do NOT retry — just serve stale cache
+    if (_t.time() - _last_failed_ts) < _COOLDOWN_AFTER_429 and cached:
+        return {p: cached[p] for p in pairs if p in cached}
 
-    fresh: Dict[str, Dict[str, float]] = {}
-    for p in SUPPORTED_PAIRS:
-        if p == "GOLD/USD":
-            if gold:
-                fresh[p] = gold
-        else:
-            base = p.split("/")[0]
-            if base in crypto:
-                fresh[p] = crypto[base]
+    # Single-flight: only one refresh in-flight at a time
+    async with _price_lock:
+        # Re-check after acquiring lock (another coroutine may have just refreshed)
+        cached = _price_cache["data"]
+        age = _t.time() - _price_cache["ts"]
+        if age < _CACHE_TTL and all(p in cached for p in pairs):
+            return {p: cached[p] for p in pairs if p in cached}
+        if (_t.time() - _last_failed_ts) < _COOLDOWN_AFTER_429 and cached:
+            return {p: cached[p] for p in pairs if p in cached}
 
-    # Merge: prefer fresh data, keep cached values for missing pairs
-    merged = {**cached, **fresh}
-    if merged:
-        _price_cache["data"] = merged
-        if fresh:  # only bump ts if we actually got new data
-            _price_cache["ts"] = time.time()
-    return {p: merged[p] for p in pairs if p in merged}
+        crypto_syms = [p.split("/")[0] for p in SUPPORTED_PAIRS if p != "GOLD/USD"]
+        tasks = [fetch_crypto_prices(crypto_syms), fetch_gold_price()]
+        res = await asyncio.gather(*tasks, return_exceptions=True)
+        crypto = res[0] if isinstance(res[0], dict) else {}
+        gold = res[1] if isinstance(res[1], dict) else None
+
+        fresh: Dict[str, Dict[str, float]] = {}
+        for p in SUPPORTED_PAIRS:
+            if p == "GOLD/USD":
+                if gold:
+                    fresh[p] = gold
+            else:
+                base = p.split("/")[0]
+                if base in crypto:
+                    fresh[p] = crypto[base]
+
+        # Merge: prefer fresh data, keep cached values for missing pairs
+        merged = {**cached, **fresh}
+        if merged:
+            _price_cache["data"] = merged
+            if fresh:  # only bump ts if we actually got new data
+                _price_cache["ts"] = _t.time()
+        return {p: merged[p] for p in pairs if p in merged}
 
 
 # ---------- Settings helper ----------
@@ -278,6 +304,7 @@ async def send_alert_email(alert: Alert, settings: Settings) -> bool:
 
 # ---------- Signal check core ----------
 async def run_signal_check() -> List[Alert]:
+    from datetime import timedelta
     settings = await get_settings_doc()
     assets = await db.assets.find({"status": "ACTIVE"}, {"_id": 0}).to_list(1000)
     if not assets:
@@ -285,6 +312,17 @@ async def run_signal_check() -> List[Alert]:
     pairs = list({a["pair"] for a in assets})
     prices = await get_all_prices(pairs)
     new_alerts: List[Alert] = []
+
+    # Batch-fetch recent alerts (last 30 min) once; build in-memory lookup
+    cutoff = (datetime.now(timezone.utc) - timedelta(minutes=30)).isoformat()
+    recent = await db.alerts.find(
+        {"created_at": {"$gte": cutoff}}, {"_id": 0}
+    ).to_list(1000)
+    alert_lookup: Dict[tuple, str] = {}
+    for al in recent:
+        key = (al["pair"], al["action"])
+        if key not in alert_lookup or al["created_at"] > alert_lookup[key]:
+            alert_lookup[key] = al["created_at"]
 
     for a in assets:
         pair = a["pair"]
@@ -300,19 +338,9 @@ async def run_signal_check() -> List[Alert]:
             continue
         action = "SELL" if change > 0 else "BUY"
 
-        # de-dupe: skip if last alert for this pair within 30 min with same action
-        last = await db.alerts.find_one(
-            {"pair": pair, "action": action},
-            sort=[("created_at", -1)],
-            projection={"_id": 0},
-        )
-        if last:
-            try:
-                last_dt = datetime.fromisoformat(last["created_at"])
-                if (datetime.now(timezone.utc) - last_dt).total_seconds() < 1800:
-                    continue
-            except Exception:
-                pass
+        # de-dupe via in-memory lookup
+        if (pair, action) in alert_lookup:
+            continue
 
         rationale = await ai_signal_rationale(pair, cp, bp, change, action, settings.mode)
         alert = Alert(
@@ -324,6 +352,7 @@ async def run_signal_check() -> List[Alert]:
         alert.email_sent = sent
         await db.alerts.insert_one(alert.model_dump())
         new_alerts.append(alert)
+        alert_lookup[(pair, action)] = alert.created_at  # prevent re-trigger in same run
     return new_alerts
 
 
