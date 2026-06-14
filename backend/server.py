@@ -111,8 +111,34 @@ class Alert(BaseModel):
 
 
 # ---------- Price fetchers ----------
+async def fetch_okx_prices(symbols: List[str]) -> Dict[str, Dict[str, float]]:
+    """Primary crypto source — OKX public spot tickers. No auth, no per-IP rate limits."""
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as c:
+            r = await c.get("https://www.okx.com/api/v5/market/tickers?instType=SPOT")
+            r.raise_for_status()
+            data = r.json().get("data", [])
+        # Build lookup: {"BTC-USDT": ticker_dict}
+        lookup = {t["instId"]: t for t in data}
+        out: Dict[str, Dict[str, float]] = {}
+        for sym in symbols:
+            t = lookup.get(f"{sym}-USDT")
+            if not t:
+                continue
+            try:
+                last = float(t["last"])
+                open24 = float(t["open24h"])
+                change = ((last - open24) / open24 * 100) if open24 > 0 else 0.0
+                out[sym] = {"price": last, "change_24h": change}
+            except (KeyError, ValueError, TypeError):
+                continue
+        return out
+    except Exception as e:
+        logger.warning(f"OKX fetch failed: {e}")
+        return {}
+
 async def fetch_crypto_prices(symbols: List[str]) -> Dict[str, Dict[str, float]]:
-    """Returns {SYM: {price, change_24h}}. Returns ("RATE_LIMITED", {}) tuple-style via raise on 429."""
+    """CoinGecko fallback. Used only for symbols not on OKX or when OKX is down."""
     global _last_failed_ts, _last_429_log_ts
     import time as _t
     ids = [CG_IDS[s] for s in symbols if s in CG_IDS]
@@ -183,10 +209,22 @@ async def get_all_prices(pairs: List[str]) -> Dict[str, Dict[str, float]]:
             return {p: cached[p] for p in pairs if p in cached}
 
         crypto_syms = [p.split("/")[0] for p in SUPPORTED_PAIRS if p != "GOLD/USD"]
-        tasks = [fetch_crypto_prices(crypto_syms), fetch_gold_price()]
-        res = await asyncio.gather(*tasks, return_exceptions=True)
-        crypto = res[0] if isinstance(res[0], dict) else {}
-        gold = res[1] if isinstance(res[1], dict) else None
+
+        # PRIMARY: OKX (no rate limits, geo-unrestricted from our region) + Gold API
+        okx_task = fetch_okx_prices(crypto_syms)
+        gold_task = fetch_gold_price()
+        okx_crypto, gold = await asyncio.gather(okx_task, gold_task, return_exceptions=True)
+        okx_crypto = okx_crypto if isinstance(okx_crypto, dict) else {}
+        gold = gold if isinstance(gold, dict) else None
+
+        # FALLBACK: CoinGecko for symbols missing from OKX
+        missing_syms = [s for s in crypto_syms if s not in okx_crypto]
+        cg_crypto = {}
+        if missing_syms:
+            cg_crypto = await fetch_crypto_prices(missing_syms)
+
+        # Merge crypto sources (OKX takes precedence)
+        crypto = {**cg_crypto, **okx_crypto}
 
         fresh: Dict[str, Dict[str, float]] = {}
         for p in SUPPORTED_PAIRS:
