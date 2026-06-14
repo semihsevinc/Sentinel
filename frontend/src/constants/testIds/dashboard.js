@@ -48,7 +48,9 @@ export const TID = {
   thresholdInput: "threshold-input",
   recipientEmailInput: "recipient-email-input",
   resendKeyInput: "resend-key-input",
+  resendKeyStatus: "resend-key-status",
   saveSettingsBtn: "save-settings-btn",
+  testEmailBtn: "send-test-email-btn",
 
   // AI analyze
   aiAnalyzeBtn: (pair) => `ai-analyze-${pair.replace("/", "-")}`,

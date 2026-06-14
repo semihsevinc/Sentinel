@@ -517,6 +517,46 @@ async def ai_analyze(body: dict):
         raise HTTPException(500, "AI analysis failed")
 
 
+@api.post("/email/test")
+async def send_test_email():
+    settings = await get_settings_doc()
+    key = settings.resend_api_key or RESEND_API_KEY
+    to = settings.recipient_email or DEFAULT_RECIPIENT
+    if not key:
+        raise HTTPException(400, "No Resend API key configured. Save your key in Settings.")
+    if not to:
+        raise HTTPException(400, "No recipient email configured.")
+    try:
+        resend.api_key = key
+        html = f"""
+        <table width="100%" style="font-family:'Courier New',monospace;background:#050505;color:#fff;padding:24px;">
+          <tr><td style="border:1px solid #262626;padding:20px;">
+            <h2 style="color:#F5D90A;margin:0 0 12px;letter-spacing:2px;">SENTINEL // TRADER · TEST EMAIL</h2>
+            <p style="color:#A3A3A3;line-height:1.6;">Your Resend configuration is working. Real BUY/SELL alerts will arrive here whenever a position crosses your threshold.</p>
+            <ul style="color:#fff;padding-left:18px;line-height:1.8;">
+              <li>Mode: <strong>{settings.mode}</strong></li>
+              <li>Threshold: <strong style="color:#F5D90A;">{settings.threshold_pct:.2f}%</strong></li>
+              <li>Recipient: <strong>{to}</strong></li>
+            </ul>
+            <p style="font-size:10px;color:#525252;border-top:1px solid #262626;padding-top:12px;margin-top:16px;">
+              Automated configuration test. No financial action required.
+            </p>
+          </td></tr>
+        </table>
+        """
+        params = {
+            "from": SENDER_EMAIL,
+            "to": [to],
+            "subject": "[TEST] Sentinel Trader — Resend configured ✓",
+            "html": html,
+        }
+        result = await asyncio.to_thread(resend.Emails.send, params)
+        return {"ok": True, "recipient": to, "email_id": result.get("id")}
+    except Exception as e:
+        logger.error(f"Test email failed: {e}")
+        raise HTTPException(500, f"Failed to send: {e}")
+
+
 app.include_router(api)
 app.add_middleware(
     CORSMiddleware,

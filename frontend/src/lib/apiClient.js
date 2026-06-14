@@ -19,6 +19,7 @@ export const api = {
   clearAlerts: () => http.delete("/alerts").then(r => r.data),
   runSignalCheck: () => http.post("/signals/check").then(r => r.data),
   aiAnalyze: (pair, mode) => http.post("/ai/analyze", { pair, mode }).then(r => r.data),
+  sendTestEmail: () => http.post("/email/test").then(r => r.data),
 };
 
 export const fmtUsd = (n, digits = 2) => {
