@@ -1,74 +1,523 @@
-from fastapi import FastAPI, APIRouter
+from fastapi import FastAPI, APIRouter, HTTPException
+from contextlib import asynccontextmanager
 from dotenv import load_dotenv
 from starlette.middleware.cors import CORSMiddleware
 from motor.motor_asyncio import AsyncIOMotorClient
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
 import os
 import logging
-from pathlib import Path
-from pydantic import BaseModel, Field, ConfigDict
-from typing import List
+import asyncio
 import uuid
+import httpx
+import resend
+from pathlib import Path
+from pydantic import BaseModel, Field
+from typing import List, Optional, Dict
 from datetime import datetime, timezone
 
+from emergentintegrations.llm.chat import LlmChat, UserMessage
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
 
-# MongoDB connection
+# ---------- DB ----------
 mongo_url = os.environ['MONGO_URL']
 client = AsyncIOMotorClient(mongo_url)
 db = client[os.environ['DB_NAME']]
 
-# Create the main app without a prefix
-app = FastAPI()
+# ---------- Config ----------
+EMERGENT_LLM_KEY = os.environ.get('EMERGENT_LLM_KEY', '')
+RESEND_API_KEY = os.environ.get('RESEND_API_KEY', '')
+SENDER_EMAIL = os.environ.get('SENDER_EMAIL', 'onboarding@resend.dev')
+DEFAULT_RECIPIENT = os.environ.get('RECIPIENT_EMAIL', '')
 
-# Create a router with the /api prefix
-api_router = APIRouter(prefix="/api")
+logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
+logger = logging.getLogger(__name__)
 
+# CoinGecko mapping
+CG_IDS = {
+    "BTC": "bitcoin", "ETH": "ethereum", "SOL": "solana", "BNB": "binancecoin",
+    "XRP": "ripple", "ADA": "cardano", "DOGE": "dogecoin", "POL": "polygon-ecosystem-token",
+    "AVAX": "avalanche-2", "DOT": "polkadot", "LINK": "chainlink", "LTC": "litecoin",
+    "USDT": "tether"
+}
 
-# Define Models
-class StatusCheck(BaseModel):
-    model_config = ConfigDict(extra="ignore")  # Ignore MongoDB's _id field
-    
+SUPPORTED_PAIRS = [
+    "BTC/USDT", "ETH/USDT", "SOL/USDT", "BNB/USDT", "XRP/USDT",
+    "ADA/USDT", "DOGE/USDT", "AVAX/USDT", "DOT/USDT", "LINK/USDT",
+    "POL/USDT", "LTC/USDT", "GOLD/USD"
+]
+
+# Simple in-memory price cache to avoid CoinGecko rate limits
+_price_cache: Dict[str, Dict] = {"data": {}, "ts": 0.0}
+_CACHE_TTL = 60  # seconds
+
+# ---------- Models ----------
+class Asset(BaseModel):
     id: str = Field(default_factory=lambda: str(uuid.uuid4()))
-    client_name: str
-    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    pair: str
+    amount: float
+    buy_price: float
+    status: str = "ACTIVE"  # ACTIVE / CLOSED
+    sell_price: Optional[float] = None
+    note: Optional[str] = ""
+    created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
 
-class StatusCheckCreate(BaseModel):
-    client_name: str
+class AssetIn(BaseModel):
+    pair: str
+    amount: float
+    buy_price: float
+    status: str = "ACTIVE"
+    sell_price: Optional[float] = None
+    note: Optional[str] = ""
 
-# Add your routes to the router instead of directly to app
-@api_router.get("/")
+class Settings(BaseModel):
+    id: str = "default"
+    mode: str = "DAY_TRADER"  # DAY_TRADER / LONG_TERM
+    threshold_pct: float = 5.0
+    recipient_email: str = ""
+    resend_api_key: str = ""
+
+class Alert(BaseModel):
+    id: str = Field(default_factory=lambda: str(uuid.uuid4()))
+    pair: str
+    action: str  # BUY / SELL
+    current_price: float
+    target_price: float
+    change_pct: float
+    rationale: str
+    mode: str
+    threshold: float
+    email_sent: bool = False
+    created_at: str = Field(default_factory=lambda: datetime.now(timezone.utc).isoformat())
+
+
+# ---------- Price fetchers ----------
+async def fetch_crypto_prices(symbols: List[str]) -> Dict[str, float]:
+    ids = [CG_IDS[s] for s in symbols if s in CG_IDS]
+    if not ids:
+        return {}
+    url = f"https://api.coingecko.com/api/v3/simple/price?ids={','.join(ids)}&vs_currencies=usd&include_24hr_change=true"
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as c:
+            r = await c.get(url)
+            r.raise_for_status()
+            data = r.json()
+        if not isinstance(data, dict) or "status" in data and isinstance(data.get("status"), dict) and data["status"].get("error_code"):
+            logger.warning(f"CoinGecko rate-limited: {data}")
+            return {}
+        out = {}
+        for sym in symbols:
+            cid = CG_IDS.get(sym)
+            entry = data.get(cid) if cid else None
+            if isinstance(entry, dict) and "usd" in entry:
+                out[sym] = {
+                    "price": float(entry["usd"]),
+                    "change_24h": float(entry.get("usd_24h_change", 0.0) or 0.0)
+                }
+        return out
+    except Exception as e:
+        logger.error(f"CoinGecko error: {e}")
+        return {}
+
+async def fetch_gold_price() -> Optional[Dict[str, float]]:
+    try:
+        async with httpx.AsyncClient(timeout=10.0) as c:
+            r = await c.get("https://api.gold-api.com/price/XAU")
+            r.raise_for_status()
+            d = r.json()
+            # API returns price per troy ounce in USD
+            return {"price": float(d.get("price", 0)), "change_24h": 0.0}
+    except Exception as e:
+        logger.error(f"Gold API error: {e}")
+        return None
+
+async def get_all_prices(pairs: List[str]) -> Dict[str, Dict[str, float]]:
+    import time
+    cached = _price_cache["data"]
+    age = time.time() - _price_cache["ts"]
+
+    # Serve cache if fresh
+    if age < _CACHE_TTL and all(p in cached for p in pairs):
+        return {p: cached[p] for p in pairs if p in cached}
+
+    # Refresh all supported pairs once and store in cache
+    crypto_syms = [p.split("/")[0] for p in SUPPORTED_PAIRS if p != "GOLD/USD"]
+    tasks = [fetch_crypto_prices(crypto_syms), fetch_gold_price()]
+    res = await asyncio.gather(*tasks, return_exceptions=True)
+    crypto = res[0] if isinstance(res[0], dict) else {}
+    gold = res[1] if isinstance(res[1], dict) else None
+
+    fresh: Dict[str, Dict[str, float]] = {}
+    for p in SUPPORTED_PAIRS:
+        if p == "GOLD/USD":
+            if gold:
+                fresh[p] = gold
+        else:
+            base = p.split("/")[0]
+            if base in crypto:
+                fresh[p] = crypto[base]
+
+    # Merge: prefer fresh data, keep cached values for missing pairs
+    merged = {**cached, **fresh}
+    if merged:
+        _price_cache["data"] = merged
+        if fresh:  # only bump ts if we actually got new data
+            _price_cache["ts"] = time.time()
+    return {p: merged[p] for p in pairs if p in merged}
+
+
+# ---------- Settings helper ----------
+async def get_settings_doc() -> Settings:
+    doc = await db.settings.find_one({"id": "default"}, {"_id": 0})
+    if not doc:
+        s = Settings(recipient_email=DEFAULT_RECIPIENT, resend_api_key=RESEND_API_KEY)
+        await db.settings.insert_one(s.model_dump())
+        return s
+    return Settings(**doc)
+
+
+# ---------- AI Rationale ----------
+async def ai_signal_rationale(pair: str, current_price: float, buy_price: float,
+                              change_pct: float, action: str, mode: str) -> str:
+    if not EMERGENT_LLM_KEY:
+        return f"{action} signal: {pair} moved {change_pct:+.2f}% from entry. Threshold-based recommendation in {mode} mode."
+    try:
+        sys_msg = (
+            "You are a concise crypto/gold market analyst. Output ONLY 3 bullet points "
+            "(use '- ' prefix, no markdown bold) explaining the BUY/SELL signal rationale. "
+            "Reference current trend, sentiment context, and risk note. Keep total under 80 words. "
+            "Do NOT include disclaimers."
+        )
+        chat = LlmChat(
+            api_key=EMERGENT_LLM_KEY,
+            session_id=f"signal-{pair}-{uuid.uuid4().hex[:8]}",
+            system_message=sys_msg,
+        ).with_model("gemini", "gemini-3-flash-preview")
+
+        prompt = (
+            f"Asset: {pair}\nCurrent Price: ${current_price:,.2f}\n"
+            f"Entry Price: ${buy_price:,.2f}\nChange: {change_pct:+.2f}%\n"
+            f"Action: {action}\nMode: {mode} ({'short-term 15m/1h/4h' if mode=='DAY_TRADER' else 'daily/weekly macro'})\n"
+            "Generate 3-bullet rationale."
+        )
+        chunks = []
+        async for ev in chat.stream_message(UserMessage(text=prompt)):
+            cls_name = type(ev).__name__
+            if cls_name == "TextDelta":
+                chunks.append(ev.content)
+            elif cls_name == "StreamDone":
+                break
+        text = "".join(chunks).strip()
+        return text or f"{action} signal at {change_pct:+.2f}% threshold breach."
+    except Exception as e:
+        logger.error(f"AI rationale error: {e}")
+        return f"{action} signal: {pair} moved {change_pct:+.2f}% from entry. (AI offline)"
+
+
+# ---------- Email ----------
+def build_email_html(alert: Alert, mode: str) -> str:
+    color = "#00E676" if alert.action == "BUY" else "#FF3B30"
+    rationale_html = "".join(
+        f"<li style='margin:4px 0;'>{line.lstrip('- ').strip()}</li>"
+        for line in alert.rationale.splitlines() if line.strip()
+    )
+    rr = "1 : 2" if alert.action == "BUY" else "1 : 1.5"
+    return f"""
+    <table width="100%" cellpadding="0" cellspacing="0" style="font-family:'Courier New',monospace;background:#050505;color:#fff;padding:24px;">
+      <tr><td style="border:1px solid #262626;padding:20px;">
+        <h2 style="color:{color};margin:0 0 8px;letter-spacing:2px;">{alert.action} SIGNAL — {alert.pair}</h2>
+        <p style="color:#A3A3A3;margin:0 0 16px;font-size:12px;letter-spacing:1px;">MODE: {mode}</p>
+        <table style="width:100%;border-collapse:collapse;margin-bottom:16px;">
+          <tr><td style="padding:6px 0;color:#A3A3A3;">Current Price</td><td style="text-align:right;color:#fff;">${alert.current_price:,.2f}</td></tr>
+          <tr><td style="padding:6px 0;color:#A3A3A3;">Entry / Target</td><td style="text-align:right;color:#fff;">${alert.target_price:,.2f}</td></tr>
+          <tr><td style="padding:6px 0;color:#A3A3A3;">Change</td><td style="text-align:right;color:{color};">{alert.change_pct:+.2f}%</td></tr>
+          <tr><td style="padding:6px 0;color:#A3A3A3;">Threshold</td><td style="text-align:right;color:#F5D90A;">{alert.threshold:.2f}%</td></tr>
+          <tr><td style="padding:6px 0;color:#A3A3A3;">Risk / Reward</td><td style="text-align:right;color:#F5D90A;">{rr}</td></tr>
+        </table>
+        <h3 style="color:#F5D90A;font-size:13px;letter-spacing:1px;margin:0 0 8px;">CATALYST</h3>
+        <ul style="color:#fff;padding-left:18px;margin:0 0 16px;">{rationale_html}</ul>
+        <p style="font-size:10px;color:#525252;border-top:1px solid #262626;padding-top:12px;margin:0;">
+          DISCLAIMER: This is an automated algorithmic signal. Not financial advice. Crypto and gold markets are highly volatile. Do your own research.
+        </p>
+      </td></tr>
+    </table>
+    """
+
+async def send_alert_email(alert: Alert, settings: Settings) -> bool:
+    key = settings.resend_api_key or RESEND_API_KEY
+    to = settings.recipient_email or DEFAULT_RECIPIENT
+    if not key or not to:
+        logger.warning("Resend key or recipient not configured. Skipping email.")
+        return False
+    try:
+        resend.api_key = key
+        params = {
+            "from": SENDER_EMAIL,
+            "to": [to],
+            "subject": f"[{alert.action}] {alert.pair} — {alert.change_pct:+.2f}% threshold hit",
+            "html": build_email_html(alert, settings.mode),
+        }
+        await asyncio.to_thread(resend.Emails.send, params)
+        return True
+    except Exception as e:
+        logger.error(f"Email send failed: {e}")
+        return False
+
+
+# ---------- Signal check core ----------
+async def run_signal_check() -> List[Alert]:
+    settings = await get_settings_doc()
+    assets = await db.assets.find({"status": "ACTIVE"}, {"_id": 0}).to_list(1000)
+    if not assets:
+        return []
+    pairs = list({a["pair"] for a in assets})
+    prices = await get_all_prices(pairs)
+    new_alerts: List[Alert] = []
+
+    for a in assets:
+        pair = a["pair"]
+        price_info = prices.get(pair)
+        if not price_info:
+            continue
+        cp = price_info["price"]
+        bp = float(a["buy_price"])
+        if bp <= 0:
+            continue
+        change = ((cp - bp) / bp) * 100
+        if abs(change) < settings.threshold_pct:
+            continue
+        action = "SELL" if change > 0 else "BUY"
+
+        # de-dupe: skip if last alert for this pair within 30 min with same action
+        last = await db.alerts.find_one(
+            {"pair": pair, "action": action},
+            sort=[("created_at", -1)],
+            projection={"_id": 0},
+        )
+        if last:
+            try:
+                last_dt = datetime.fromisoformat(last["created_at"])
+                if (datetime.now(timezone.utc) - last_dt).total_seconds() < 1800:
+                    continue
+            except Exception:
+                pass
+
+        rationale = await ai_signal_rationale(pair, cp, bp, change, action, settings.mode)
+        alert = Alert(
+            pair=pair, action=action, current_price=cp, target_price=bp,
+            change_pct=change, rationale=rationale, mode=settings.mode,
+            threshold=settings.threshold_pct,
+        )
+        sent = await send_alert_email(alert, settings)
+        alert.email_sent = sent
+        await db.alerts.insert_one(alert.model_dump())
+        new_alerts.append(alert)
+    return new_alerts
+
+
+# ---------- FastAPI app ----------
+scheduler = AsyncIOScheduler()
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    async def job():
+        try:
+            await run_signal_check()
+        except Exception as e:
+            logger.error(f"Scheduled job error: {e}")
+    scheduler.add_job(job, "interval", minutes=5, id="signal_check", replace_existing=True)
+    scheduler.start()
+    logger.info("Scheduler started — signal check every 5 min")
+    yield
+    scheduler.shutdown(wait=False)
+    client.close()
+
+app = FastAPI(lifespan=lifespan)
+api = APIRouter(prefix="/api")
+
+
+# ---------- Routes ----------
+@api.get("/")
 async def root():
-    return {"message": "Hello World"}
+    return {"service": "AI Investment Assistant", "status": "online"}
 
-@api_router.post("/status", response_model=StatusCheck)
-async def create_status_check(input: StatusCheckCreate):
-    status_dict = input.model_dump()
-    status_obj = StatusCheck(**status_dict)
-    
-    # Convert to dict and serialize datetime to ISO string for MongoDB
-    doc = status_obj.model_dump()
-    doc['timestamp'] = doc['timestamp'].isoformat()
-    
-    _ = await db.status_checks.insert_one(doc)
-    return status_obj
+@api.get("/supported-pairs")
+async def supported_pairs():
+    return {"pairs": SUPPORTED_PAIRS}
 
-@api_router.get("/status", response_model=List[StatusCheck])
-async def get_status_checks():
-    # Exclude MongoDB's _id field from the query results
-    status_checks = await db.status_checks.find({}, {"_id": 0}).to_list(1000)
-    
-    # Convert ISO string timestamps back to datetime objects
-    for check in status_checks:
-        if isinstance(check['timestamp'], str):
-            check['timestamp'] = datetime.fromisoformat(check['timestamp'])
-    
-    return status_checks
+@api.get("/prices")
+async def prices(pairs: Optional[str] = None):
+    p_list = pairs.split(",") if pairs else SUPPORTED_PAIRS
+    data = await get_all_prices(p_list)
+    return {"prices": data, "fetched_at": datetime.now(timezone.utc).isoformat()}
 
-# Include the router in the main app
-app.include_router(api_router)
+@api.get("/assets")
+async def list_assets():
+    docs = await db.assets.find({}, {"_id": 0}).sort("created_at", -1).to_list(1000)
+    return docs
 
+@api.post("/assets")
+async def create_asset(body: AssetIn):
+    if body.pair not in SUPPORTED_PAIRS:
+        raise HTTPException(400, "Unsupported pair")
+    if body.status == "CLOSED" and body.sell_price is None:
+        raise HTTPException(400, "Sell price required when status is CLOSED")
+    asset = Asset(**body.model_dump())
+    await db.assets.insert_one(asset.model_dump())
+    return asset
+
+@api.put("/assets/{asset_id}")
+async def update_asset(asset_id: str, body: AssetIn):
+    if body.status == "CLOSED" and body.sell_price is None:
+        raise HTTPException(400, "Sell price required when status is CLOSED")
+    upd = body.model_dump()
+    res = await db.assets.update_one({"id": asset_id}, {"$set": upd})
+    if res.matched_count == 0:
+        raise HTTPException(404, "Asset not found")
+    doc = await db.assets.find_one({"id": asset_id}, {"_id": 0})
+    return doc
+
+@api.delete("/assets/{asset_id}")
+async def delete_asset(asset_id: str):
+    res = await db.assets.delete_one({"id": asset_id})
+    if res.deleted_count == 0:
+        raise HTTPException(404, "Asset not found")
+    return {"ok": True}
+
+@api.get("/portfolio")
+async def portfolio_summary():
+    assets = await db.assets.find({}, {"_id": 0}).to_list(1000)
+    pairs = list({a["pair"] for a in assets if a["status"] == "ACTIVE"})
+    prices_map = await get_all_prices(pairs) if pairs else {}
+
+    rows = []
+    total_cost = 0.0
+    total_value = 0.0
+    realized_pl = 0.0
+    for a in assets:
+        amt = float(a["amount"])
+        bp = float(a["buy_price"])
+        cost = amt * bp
+        if a["status"] == "ACTIVE":
+            cp_info = prices_map.get(a["pair"])
+            cp = cp_info["price"] if cp_info else 0.0
+            value = amt * cp
+            pl = value - cost
+            pl_pct = ((cp - bp) / bp * 100) if bp > 0 else 0.0
+            total_cost += cost
+            total_value += value
+            change_24h = cp_info["change_24h"] if cp_info else 0.0
+        else:
+            sp = float(a.get("sell_price") or 0)
+            value = amt * sp
+            pl = value - cost
+            pl_pct = ((sp - bp) / bp * 100) if bp > 0 else 0.0
+            realized_pl += pl
+            cp = sp
+            change_24h = 0.0
+        rows.append({
+            **a,
+            "current_price": cp,
+            "current_value": value,
+            "cost_basis": cost,
+            "pl_abs": pl,
+            "pl_pct": pl_pct,
+            "change_24h": change_24h,
+        })
+    unrealized = total_value - total_cost
+    total_pl_pct = (unrealized / total_cost * 100) if total_cost > 0 else 0.0
+    return {
+        "rows": rows,
+        "summary": {
+            "total_cost": total_cost,
+            "total_value": total_value,
+            "unrealized_pl": unrealized,
+            "realized_pl": realized_pl,
+            "total_pl_pct": total_pl_pct,
+            "active_count": sum(1 for a in assets if a["status"] == "ACTIVE"),
+            "closed_count": sum(1 for a in assets if a["status"] == "CLOSED"),
+        },
+    }
+
+@api.get("/settings")
+async def get_settings():
+    s = await get_settings_doc()
+    # Don't return resend_api_key in plain text - return masked
+    d = s.model_dump()
+    if d.get("resend_api_key"):
+        d["resend_api_key_masked"] = d["resend_api_key"][:6] + "..." + d["resend_api_key"][-4:]
+    else:
+        d["resend_api_key_masked"] = ""
+    d.pop("resend_api_key", None)
+    return d
+
+@api.put("/settings")
+async def update_settings(body: dict):
+    current = await get_settings_doc()
+    update = current.model_dump()
+    for k in ("mode", "threshold_pct", "recipient_email", "resend_api_key"):
+        if k in body and body[k] not in (None, ""):
+            update[k] = body[k]
+        elif k in body and body[k] == "" and k in ("recipient_email", "resend_api_key"):
+            update[k] = ""
+    await db.settings.update_one({"id": "default"}, {"$set": update}, upsert=True)
+    return await get_settings()
+
+@api.get("/alerts")
+async def list_alerts(limit: int = 50):
+    docs = await db.alerts.find({}, {"_id": 0}).sort("created_at", -1).to_list(limit)
+    return docs
+
+@api.delete("/alerts")
+async def clear_alerts():
+    await db.alerts.delete_many({})
+    return {"ok": True}
+
+@api.post("/signals/check")
+async def trigger_signal_check():
+    alerts = await run_signal_check()
+    return {"triggered": len(alerts), "alerts": [a.model_dump() for a in alerts]}
+
+@api.post("/ai/analyze")
+async def ai_analyze(body: dict):
+    pair = body.get("pair")
+    mode = body.get("mode", "DAY_TRADER")
+    if not pair:
+        raise HTTPException(400, "pair required")
+    prices_map = await get_all_prices([pair])
+    pinfo = prices_map.get(pair)
+    if not pinfo:
+        raise HTTPException(400, "Price unavailable")
+    if not EMERGENT_LLM_KEY:
+        return {"analysis": f"AI offline. Current {pair} price: ${pinfo['price']:,.2f} (24h {pinfo['change_24h']:+.2f}%)"}
+    try:
+        chat = LlmChat(
+            api_key=EMERGENT_LLM_KEY,
+            session_id=f"analyze-{uuid.uuid4().hex[:8]}",
+            system_message=(
+                "You are a concise crypto/gold market analyst. Provide a 4-bullet market view "
+                "(trend, sentiment, key level, action bias). No markdown bold. Each bullet ≤20 words."
+            ),
+        ).with_model("gemini", "gemini-3-flash-preview")
+        msg = UserMessage(text=(
+            f"Pair: {pair}\nPrice: ${pinfo['price']:,.2f}\n24h change: {pinfo['change_24h']:+.2f}%\n"
+            f"Mode: {mode} ({'short-term' if mode=='DAY_TRADER' else 'long-term macro'}). Analyze."
+        ))
+        chunks = []
+        async for ev in chat.stream_message(msg):
+            cls_name = type(ev).__name__
+            if cls_name == "TextDelta":
+                chunks.append(ev.content)
+            elif cls_name == "StreamDone":
+                break
+        return {"analysis": "".join(chunks).strip(), "price": pinfo["price"], "change_24h": pinfo["change_24h"]}
+    except Exception as e:
+        logger.error(f"AI analyze error: {e}")
+        raise HTTPException(500, "AI analysis failed")
+
+
+app.include_router(api)
 app.add_middleware(
     CORSMiddleware,
     allow_credentials=True,
@@ -76,14 +525,3 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-# Configure logging
-logging.basicConfig(
-    level=logging.INFO,
-    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
-)
-logger = logging.getLogger(__name__)
-
-@app.on_event("shutdown")
-async def shutdown_db_client():
-    client.close()
